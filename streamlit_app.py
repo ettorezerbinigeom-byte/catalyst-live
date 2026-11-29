@@ -880,7 +880,7 @@ def data_breve(iso):
         return "…"
 
 
-CTS = {"QFIN", "CLSK", "AMBA"}  # titoli del progetto CTS: non entrano nei risultati di Catalyst
+CTS = {"QFIN", "CLSK", "AMBA", "TITN", "ADSK"}  # titoli del progetto CTS: non entrano nei risultati di Catalyst
 
 
 def righe_risultati(dati, live):
@@ -1068,16 +1068,16 @@ def vista_risultati(dati, live):
                            cls(sum(v))) for tk, v in sorted(per_tk.items(), key=lambda kv: sum(kv[1])))
         md(f'<div class="card"><details class="sk" style="border:0;margin:0;padding:0"><summary>Titolo per titolo</summary>'
            f'<div style="margin-top:6px">{txt}</div></details></div>')
-    altre = et.get("altre") or []
+    altre = [a for a in et.get("altre") or [] if (a.get("titolo") or "").upper() not in CTS]
     if altre:
-        v = sum(a.get("risultatoEtoro") or 0 for a in altre)
         txt = "".join(riga(f'<b class="mono" style="color:var(--ink)">{e(a.get("titolo"))}</b> · '
-                           f'{data_breve(a.get("dataEntrata"))} → {data_breve(a.get("dataUscita"))}',
+                           f'{data_breve(a.get("dataEntrata"))} → {data_breve(a.get("dataUscita"))}'
+                           f'<div class="d">{e(a.get("progetto") or "non Catalyst")}</div>',
                            eur(a.get("risultatoEtoro") or 0, segno=True), cls(a.get("risultatoEtoro"))) for a in altre)
         md(f'<div class="card"><details class="sk" style="border:0;margin:0;padding:0"><summary>Altre {len(altre)} '
-           f'operazioni su eToro non contate ({eur(v, segno=True)})</summary><div class="sub" style="margin:6px 0">'
-           f'Non erano nel tuo Excel e non sono titoli del piano (QFIN, CLSK e AMBA sono di CTS e non compaiono). '
-           f'Se qualcuna è di Catalyst, dimmelo e la aggiungo.</div>{txt}</details></div>')
+           f'operazioni su eToro, non di Catalyst</summary><div class="sub" style="margin:6px 0">'
+           f'Le tengo solo per completezza: non sono nel totale. Le operazioni di CTS non compaiono.</div>'
+           f'{txt}</details></div>')
 
 
 def vista_calendario(dati, oggi):
