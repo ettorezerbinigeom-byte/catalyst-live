@@ -693,7 +693,7 @@ def vista_oggi(dati, live, s, cap, aperta, oggi, xbi_a):
                          f'{f"<span class=tag {az}>{e(c.get("azione"))}</span>" if az else ""}{px}'
                          f'<div class="sub">{e(c.get("perche"))}</div></div>')
         carta("".join(righe) + '<div class="sub" style="margin-top:6px">Quando hai fatto un ordine scrivimelo '
-              'in chat: lo segno io e lo trovi nello Storico.</div>')
+              'in chat: lo segno io e lo trovi nei Risultati.</div>')
 
     news = dati.get("news", [])[:3]
     if news:
@@ -880,89 +880,204 @@ def data_breve(iso):
         return "…"
 
 
-def vista_storico(dati):
-    ops = []
+CTS = {"QFIN", "CLSK", "AMBA"}  # titoli del progetto CTS: non entrano nei risultati di Catalyst
+
+
+def righe_risultati(dati, live):
+    """Una riga per operazione Catalyst, con i numeri come nell'Excel (risultato vero di eToro dove c'è)."""
+    num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    righe = []
     for o in dati.get("operazioni", []):
+        tk = (o.get("titolo") or "").upper()
+        if tk in CTS:
+            continue
         ris, quota, vero = calcolo_op(o)
-        ops.append(dict(o, ris=ris, quota=quota, vero=vero))
-    if not ops:
+        imp, pe, pu, lv = (num(o.get(k)) for k in ("importo", "prezzoEntrata", "prezzoUscita", "leva"))
+        stato, stima = "chiusa", False
+        if ris is None and not o.get("dataUscita") and pe and imp and lv:
+            p_ora = (live.get(simbolo(tk)) or {}).get("p")
+            if p_ora:
+                pu, ris, stato, stima = p_ora, lv * (p_ora / pe * imp - imp), "aperta", True
+                quota = ris / imp
+        elif ris is None:
+            stato = "da completare"
+        cam = num(o.get("cambio"))
+        comm = num(o.get("commissioniUsd"))
+        try:
+            gg = (dt.date.fromisoformat(str(o.get("dataUscita") or dt.date.today())[:10])
+                  - dt.date.fromisoformat(str(o.get("dataEntrata"))[:10])).days
+        except ValueError:
+            gg = None
+        note = [o.get("nota") or ""]
+        if stima:
+            note.insert(0, "Aperta: risultato stimato al prezzo di adesso.")
+        if o.get("controllare"):
+            note.append("Dati da controllare.")
+        righe.append({
+            "nr": o.get("nr"), "titolo": tk, "entrata": o.get("dataEntrata"), "uscita": o.get("dataUscita"),
+            "giorni": gg, "importo": imp, "leva": lv, "pe": pe, "pu": pu,
+            "var": (pu / pe - 1) * 100 if pe and pu else None,
+            "comm": comm / cam if comm is not None and cam else None,
+            "ris": ris, "quota": quota, "vero": vero, "stato": stato,
+            "nota": " ".join(n for n in note if n).strip(),
+        })
+    return righe
+
+
+def tabella_excel(righe):
+    """La tabella come nell'Excel, più recente in alto, con il totale progressivo."""
+    import pandas as pd
+    prog, cum = {}, 0.0
+    for r in sorted((r for r in righe if r["stato"] == "chiusa"),
+                    key=lambda r: (str(r["uscita"] or ""), r["nr"] or 0)):
+        cum += r["ris"]
+        prog[id(r)] = cum
+    data = lambda v: dt.date.fromisoformat(str(v)[:10]) if v else None
+    df = pd.DataFrame([{
+        "N°": r["nr"], "Titolo": r["titolo"], "Entrata": data(r["entrata"]), "Uscita": data(r["uscita"]),
+        "Giorni": r["giorni"], "Importo €": r["importo"], "Leva": f'x{r["leva"]:g}' if r["leva"] else "",
+        "Prezzo entrata $": r["pe"], "Prezzo uscita $": r["pu"], "Var. prezzo %": r["var"],
+        "Commissioni €": r["comm"], "Risultato €": r["ris"],
+        "Risultato %": r["quota"] * 100 if r["quota"] is not None else None,
+        "Progressivo €": prog.get(id(r)), "Stato": r["stato"], "Note": r["nota"],
+    } for r in sorted(righe, key=lambda r: (str(r["entrata"] or ""), r["nr"] or 0), reverse=True)])
+    return df
+
+
+def vista_risultati(dati, live):
+    righe = righe_risultati(dati, live)
+    et = dati.get("etoro") or {}
+    if not righe:
         carta('<div class="sub">Ancora nessuna operazione. Mandami lo screenshot di eToro o scrivimele in chat.</div>')
         return
-    chiuse = [o for o in ops if o["ris"] is not None]
-    todo = [o for o in ops if o["ris"] is None]
-    vinte = [o for o in chiuse if o["ris"] > 0]
-    perse = [o for o in chiuse if o["ris"] < 0]
+    chiuse = [r for r in righe if r["stato"] == "chiusa"]
+    aperte = [r for r in righe if r["stato"] == "aperta"]
+    todo = [r for r in righe if r["stato"] == "da completare"]
+    vinte = [r for r in chiuse if r["ris"] > 0]
+    perse = [r for r in chiuse if r["ris"] < 0]
+    fonte = (f'Dati veri di eToro letti il {giorno(et["aggiornato"])} alle {et["aggiornato"][11:16]}, '
+             f'già tolte le commissioni. eToro conta in dollari: qui sono in euro al cambio del giorno.'
+             if et.get("aggiornato") else 'Calcolo come nell\'Excel; dove c\'è il risultato vero di eToro conta quello.')
     if chiuse:
-        tot = sum(o["ris"] for o in chiuse)
+        tot = sum(r["ris"] for r in chiuse)
+        investito = sum(r["importo"] or 0 for r in chiuse)
         wp, lp = len(vinte) / len(chiuse) * 100, len(perse) / len(chiuse) * 100
-        carta(f'<div class="eyebrow" style="margin-top:0">Risultato delle {len(chiuse)} operazioni chiuse</div>'
+        carta(f'<div class="eyebrow" style="margin-top:0">Catalyst Binari · {len(chiuse)} operazioni chiuse</div>'
               f'<div class="res {cls(tot)}">{eur(tot, segno=True)}</div>'
               f'<div class="wl"><i style="width:{wp:.1f}%;background:var(--yes)"></i><i style="flex:1"></i>'
               f'<i style="width:{lp:.1f}%;background:var(--no)"></i></div>'
-              f'<div class="sub"><b class="up">{len(vinte)}</b> in guadagno · <b class="down">{len(perse)}</b> in perdita. '
-              f'Somma delle colonne R/P DEF (con la leva); dove c\'è il risultato vero di eToro conta quello.'
-              f'{f" Le {len(todo)} da completare non sono nel totale." if todo else ""}</div>')
-        media = lambda a: sum(o["ris"] for o in a) / len(a) if a else None
-        best = max(chiuse, key=lambda o: o["ris"])
-        worst = min(chiuse, key=lambda o: o["ris"])
+              f'<div class="sub"><b class="up">{len(vinte)}</b> in guadagno · <b class="down">{len(perse)}</b> in perdita · '
+              f'{len(vinte) / len(chiuse) * 100:.0f}% vinte. Margine messo in tutto {eur(investito, 0)}, '
+              f'resa {pct(tot / investito * 100) if investito else "–"}. {fonte}</div>')
+        media = lambda a: sum(r["ris"] for r in a) / len(a) if a else None
+        best = max(chiuse, key=lambda r: r["ris"])
+        worst = min(chiuse, key=lambda r: r["ris"])
+        comm = sum(r["comm"] or 0 for r in chiuse)
         box = lambda v, testo: (f'<div class="card"><b class="{cls(v or 0)}">{eur(v, segno=True) if v is not None else "–"}</b>'
                                 f'<span class="sub">{testo}</span></div>')
         md('<div class="grid2">' + box(media(vinte), "guadagno medio quando va bene") +
            box(media(perse), "perdita media quando va male") +
-           box(best["ris"], f'la migliore: {e(best.get("titolo"))}, {data_breve(best.get("dataUscita"))}') +
-           box(worst["ris"], f'la peggiore: {e(worst.get("titolo"))}, {data_breve(worst.get("dataUscita"))}') + '</div>')
+           box(best["ris"], f'la migliore: {e(best["titolo"])}, {data_breve(best["uscita"])}') +
+           box(worst["ris"], f'la peggiore: {e(worst["titolo"])}, {data_breve(worst["uscita"])}') + '</div>')
+        if comm:
+            md(f'<div class="sub" style="margin:-4px 2px 10px">Commissioni pagate (tenere aperto la notte): '
+               f'{eur(comm)}, già tolte dal risultato.</div>')
+    if aperte:
+        v = sum(r["ris"] for r in aperte)
+        avviso(f'<b>{len(aperte)} aperte adesso</b>, stima al prezzo di ora: '
+               f'<span class="{cls(v)}">{eur(v, segno=True)}</span> (non è nel totale).')
     if todo:
-        avviso(f'<b>{len(todo)} da completare:</b> manca il prezzo di uscita o il risultato. '
-               'Mandami lo screenshot dello storico di eToro e le completo io.')
-    # mese per mese
+        avviso(f'<b>{len(todo)} da completare:</b> manca il prezzo di uscita o il risultato. Le completo appena '
+               'rileggo eToro o mi mandi lo screenshot.')
+
+    md('<div class="eyebrow">Tabella come nell\'Excel, dalla più recente</div>')
+    filtri = [f"Tutte {len(righe)}", f"In guadagno {len(vinte)}", f"In perdita {len(perse)}"]
+    if aperte:
+        filtri.insert(1, f"Aperte {len(aperte)}")
+    if todo:
+        filtri.append(f"Da completare {len(todo)}")
+    filtro = st.segmented_control("Filtro risultati", filtri, key="filtro_risultati",
+                                  label_visibility="collapsed") or "Tutte"
+    scelta = (aperte if filtro.startswith("Aperte") else vinte if filtro.startswith("In guadagno")
+              else perse if filtro.startswith("In perdita") else todo if filtro.startswith("Da completare") else righe)
+    df = tabella_excel(righe)
+    df = df[df["N°"].isin({r["nr"] for r in scelta})]
+    colore = lambda v: ("color:#1F7A4D;font-weight:600" if v > 0.005 else "color:#B42318;font-weight:600"
+                        if v < -0.005 else "") if isinstance(v, (int, float)) and v == v else ""
+    vuoto = lambda f: (lambda v: "" if v is None or v != v else f(v))
+    stile = df.style.map(colore, subset=["Risultato €", "Risultato %", "Progressivo €", "Var. prezzo %"]).format({
+        "Importo €": vuoto(lambda v: it(v)), "Commissioni €": vuoto(lambda v: it(v)),
+        "Prezzo entrata $": vuoto(lambda v: it(v, 2 if v >= 1 else 4)),
+        "Prezzo uscita $": vuoto(lambda v: it(v, 2 if v >= 1 else 4)),
+        "Var. prezzo %": vuoto(lambda v: pct(v)), "Risultato %": vuoto(lambda v: pct(v)),
+        "Risultato €": vuoto(lambda v: eur(v, segno=True)), "Progressivo €": vuoto(lambda v: eur(v, segno=True)),
+    })
+    cc = st.column_config
+    st.dataframe(
+        stile, hide_index=True, width="stretch", height=min(len(df), 14) * 35 + 38,
+        column_config={
+            "N°": cc.NumberColumn(width=44),
+            "Titolo": cc.TextColumn(width=64, pinned=True),
+            "Entrata": cc.DateColumn(format="DD/MM/YY", width=78),
+            "Uscita": cc.DateColumn(format="DD/MM/YY", width=78),
+            "Giorni": cc.NumberColumn(width=56),
+            "Importo €": cc.NumberColumn(width=84),
+            "Leva": cc.TextColumn(width=48),
+            "Prezzo entrata $": cc.NumberColumn(width=112),
+            "Prezzo uscita $": cc.NumberColumn(width=106),
+            "Var. prezzo %": cc.NumberColumn(width=100),
+            "Commissioni €": cc.NumberColumn(width=104),
+            "Risultato €": cc.NumberColumn(width=96, pinned=True),
+            "Risultato %": cc.NumberColumn(width=92),
+            "Progressivo €": cc.NumberColumn(width=106),
+            "Stato": cc.TextColumn(width=92),
+            "Note": cc.TextColumn(width="large"),
+        })
+    if chiuse:
+        tot_sel = sum(r["ris"] for r in scelta if r["stato"] == "chiusa")
+        md(f'<div class="sub" style="margin:4px 2px 0">Totale di queste righe (chiuse): '
+           f'<b class="{cls(tot_sel)}">{eur(tot_sel, segno=True)}</b>. Tocca il nome di una colonna per ordinare; '
+           f'scorri di lato per vedere tutte le colonne.</div>')
+    csv_df = tabella_excel(righe)
+    for c in ("Entrata", "Uscita"):
+        csv_df[c] = [d.strftime("%d/%m/%Y") if d else "" for d in csv_df[c]]
+    st.download_button("Scarica la tabella per Excel", csv_df.to_csv(index=False, sep=";", decimal=",",
+                                                                     float_format="%.2f")
+                       .encode("utf-8-sig"), file_name="catalyst-risultati.csv", mime="text/csv",
+                       key="scarica_risultati", width="stretch")
+
     mesi = {}
-    for o in chiuse:
-        k = str(o.get("dataUscita") or o.get("dataEntrata") or "")[:7]
+    for r in chiuse:
+        k = str(r["uscita"] or r["entrata"] or "")[:7]
         if k:
-            mesi.setdefault(k, []).append(o)
+            mesi.setdefault(k, []).append(r)
     if mesi:
         md('<div class="eyebrow">Mese per mese (per data di uscita)</div>')
-        righe = ""
+        txt = ""
         for k in sorted(mesi, reverse=True):
-            v = sum(o["ris"] for o in mesi[k])
+            v = sum(r["ris"] for r in mesi[k])
             a, m = k.split("-")
-            righe += riga(f'<b style="color:var(--ink)">{MESI[int(m) - 1].capitalize()} {a}</b> · {len(mesi[k])} operazioni',
-                          eur(v, segno=True), cls(v))
-        carta(righe)
-    # titolo per titolo
+            txt += riga(f'<b style="color:var(--ink)">{MESI[int(m) - 1].capitalize()} {a}</b> · {len(mesi[k])} operazioni',
+                        eur(v, segno=True), cls(v))
+        carta(txt)
     per_tk = {}
-    for o in chiuse:
-        per_tk.setdefault(o.get("titolo"), []).append(o["ris"])
+    for r in chiuse:
+        per_tk.setdefault(r["titolo"], []).append(r["ris"])
     if per_tk:
-        righe = "".join(riga(f'<b class="mono" style="color:var(--ink)">{e(tk)}</b> · {len(v)}', eur(sum(v), segno=True),
-                             cls(sum(v))) for tk, v in sorted(per_tk.items(), key=lambda kv: sum(kv[1])))
+        txt = "".join(riga(f'<b class="mono" style="color:var(--ink)">{e(tk)}</b> · {len(v)}', eur(sum(v), segno=True),
+                           cls(sum(v))) for tk, v in sorted(per_tk.items(), key=lambda kv: sum(kv[1])))
         md(f'<div class="card"><details class="sk" style="border:0;margin:0;padding:0"><summary>Titolo per titolo</summary>'
-           f'<div style="margin-top:6px">{righe}</div></details></div>')
-    # elenco
-    md('<div class="eyebrow">Tutte le operazioni, dalla più recente</div>')
-    filtro = st.segmented_control("Filtro storico", [f"Tutte {len(ops)}", f"Da completare {len(todo)}",
-                                                     f"In guadagno {len(vinte)}", f"In perdita {len(perse)}"],
-                                  key="filtro_storico", label_visibility="collapsed") or "Tutte"
-    lista = (todo if filtro.startswith("Da completare") else vinte if filtro.startswith("In guadagno")
-             else perse if filtro.startswith("In perdita") else ops)
-    lista = sorted(lista, key=lambda o: (str(o.get("dataEntrata") or ""), o.get("nr") or 0), reverse=True)
-    righe = ""
-    for o in lista:
-        lv = o.get("leva")
-        pe, pu = o.get("prezzoEntrata"), o.get("prezzoUscita")
-        det = (f'{eur(o["importo"]) if isinstance(o.get("importo"), (int, float)) else "?"}'
-               f'{f" · x{lv:g}" if isinstance(lv, (int, float)) else ""} · '
-               f'{prezzo(pe) if isinstance(pe, (int, float)) else "?"} → {prezzo(pu) if isinstance(pu, (int, float)) else "?"}')
-        if o["ris"] is not None:
-            dx = (f'<span class="{cls(o["ris"])}">{eur(o["ris"], segno=True)}</span>'
-                  f'<small>{pct(o["quota"] * 100) if o["quota"] is not None else ""}{" · eToro" if o["vero"] else ""}</small>')
-        else:
-            dx = 'da completare'
-        flag = '<div class="d" style="color:var(--may)">dati da controllare</div>' if o.get("controllare") else ""
-        righe += (f'<div class="op{"" if o["ris"] is not None else " todo"}"><div class="l"><span class="t">{e(o.get("titolo"))}</span> '
-                  f'<span class="d">{data_breve(o.get("dataEntrata"))} → {data_breve(o.get("dataUscita")) if o.get("dataUscita") else "…"}</span>'
-                  f'<div class="d">{det}</div>{flag}</div><div class="r">{dx}</div></div>')
-    carta(righe or '<div class="sub">Nessuna operazione in questo filtro.</div>')
+           f'<div style="margin-top:6px">{txt}</div></details></div>')
+    altre = et.get("altre") or []
+    if altre:
+        v = sum(a.get("risultatoEtoro") or 0 for a in altre)
+        txt = "".join(riga(f'<b class="mono" style="color:var(--ink)">{e(a.get("titolo"))}</b> · '
+                           f'{data_breve(a.get("dataEntrata"))} → {data_breve(a.get("dataUscita"))}',
+                           eur(a.get("risultatoEtoro") or 0, segno=True), cls(a.get("risultatoEtoro"))) for a in altre)
+        md(f'<div class="card"><details class="sk" style="border:0;margin:0;padding:0"><summary>Altre {len(altre)} '
+           f'operazioni su eToro non contate ({eur(v, segno=True)})</summary><div class="sub" style="margin:6px 0">'
+           f'Non erano nel tuo Excel e non sono titoli del piano (QFIN, CLSK e AMBA sono di CTS e non compaiono). '
+           f'Se qualcuna è di Catalyst, dimmelo e la aggiungo.</div>{txt}</details></div>')
 
 
 def vista_calendario(dati, oggi):
@@ -1182,7 +1297,7 @@ if not file_dati():
     st.error("Mancano i dati del piano (dati.json, o dati.enc con la chiave in Secrets): chiedi a Claude.")
     st.stop()
 
-VISTE = ["Oggi", "Storico", "Calendario", "Decisioni", "Consigliati", "Posizioni", "Ribasso", "News"]
+VISTE = ["Oggi", "Risultati", "Calendario", "Decisioni", "Consigliati", "Posizioni", "Ribasso", "News"]
 if st.session_state.get("vista") not in VISTE:
     st.session_state["vista"] = "Oggi"
 st.segmented_control("Sezione", VISTE, key="vista", label_visibility="collapsed")
@@ -1201,6 +1316,7 @@ def pagina():
     tickers |= {a.get("ticker") for a in dati.get("altri", [])}
     tickers |= {c.get("ticker") for c in lista_consigliati(dati)}
     tickers |= {c.get("ticker") for c in ordini_aperti(dati, oggi) + decisioni(dati, oggi)}
+    tickers |= {o.get("titolo") for o in dati.get("operazioni", []) if not o.get("dataUscita")}
     simboli = tuple(sorted({simbolo(t) for t in tickers if t} | {"XBI", "^VIX"}))
 
     errore = None
@@ -1231,8 +1347,8 @@ def pagina():
         vista_posizioni(dati, live, cap)
     elif vista == "Decisioni":
         vista_decisioni(dati, live, oggi, xbi_a)
-    elif vista == "Storico":
-        vista_storico(dati)
+    elif vista == "Risultati":
+        vista_risultati(dati, live)
     elif vista == "Calendario":
         vista_calendario(dati, oggi)
     elif vista == "News":
