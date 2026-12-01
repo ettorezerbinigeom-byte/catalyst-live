@@ -179,11 +179,21 @@ def prezzo(x, sym=""):
 
 
 def num_da_testo(s):
-    """'22,11 $' -> 22.11"""
+    """'22,11 $' -> 22.11 (un numero vero resta com'è)"""
+    if isinstance(s, (int, float)):
+        return float(s)
     try:
         return float(str(s).replace("$", "").replace("€", "").strip().replace(".", "").replace(",", "."))
     except ValueError:
         return None
+
+
+def ingresso_di(pos, stop, dati):
+    """Prezzo d'acquisto: quello scritto nel db, altrimenti dallo stop (prezzo meno la quota di stop, 10%)."""
+    if pos.get("ingresso"):
+        return num_da_testo(pos.get("ingresso"))
+    frazione = (dati.get("stato", {}) or {}).get("stop") or 0.1
+    return stop / (1 - frazione) if stop else None
 
 
 def giorno(iso):
@@ -601,9 +611,14 @@ def vista_oggi(dati, live, s, cap, aperta, oggi, xbi_a):
             elif p <= stop * 1.05:
                 avvisi.append(("may", f"<b>{tk} è vicino allo stop</b>: {prezzo(p)}, stop {prezzo(stop)} "
                                       f"({pct((stop / p - 1) * 100)})."))
-            if p >= stop / 0.8 * 1.3:
-                avvisi.append(("yes", f"<b>{tk} è salita più del 30%</b> dall'ingresso stimato: "
+            ingr = ingresso_di(pos, stop, dati)
+            if ingr and p >= ingr * 1.3:
+                avvisi.append(("yes", f"<b>{tk} è salita più del 30%</b> dal prezzo d'acquisto: "
                                       "la regola del piano dice di vendere metà."))
+        tp = num_da_testo(pos.get("takeProfit")) if pos.get("takeProfit") else None
+        if p and tp and p >= tp:
+            avvisi.append(("yes", f"<b>{tk} ha toccato il take profit</b> ({prezzo(tp)}): "
+                                  "eToro dovrebbe averla chiusa, controlla."))
     for c in decisioni(dati, oggi, 30):
         tk = c.get("ticker")
         if tk in dati.get("posizioni", {}):
@@ -721,21 +736,31 @@ def vista_posizioni(dati, live, cap):
             righe += riga("Guadagno o perdita stimato", eur(r["pl"], segno=True), cls(r["pl"]))
         righe += riga(f"eToro alle {(dati.get('stato', {}).get('aggiornato') or '')[11:16]}",
                       f'{eur(p.get("valore", 0))} ({eur(p.get("pl", 0), segno=True)})')
+        ingresso = ingresso_di(p, stop, dati)
+        tp = num_da_testo(p.get("takeProfit")) if p.get("takeProfit") else None
+        if ingresso:
+            righe += riga("Prezzo d'acquisto" if p.get("ingresso") else "Prezzo d'acquisto stimato dallo stop",
+                          prezzo(ingresso, sym))
         if stop:
-            ingresso = stop / 0.8
             righe += riga("Stop", prezzo(stop, sym))
             if prz:
                 dist = (stop / prz - 1) * 100
                 righe += riga("Distanza dallo stop", pct(dist), "down" if dist > -5 else "")
-                mov = (prz / ingresso - 1) * 100
-                righe += riga("Dall'ingresso stimato (stop ÷ 0,8)", f"{pct(mov)} · con x{p.get('leva', 2)} "
-                              f"{pct(mov * (p.get('leva') or 2))}", cls(mov))
+        if tp:
+            righe += riga("Take profit", prezzo(tp, sym))
+            if prz:
+                righe += riga("Distanza dal take profit", pct((tp / prz - 1) * 100))
+        if ingresso and prz:
+            mov = (prz / ingresso - 1) * 100
+            leva = p.get("leva") or 2
+            righe += riga("Dall'acquisto", f"{pct(mov)} · con x{leva} {pct(mov * leva)}", cls(mov))
         if p.get("azione"):
             righe += f'<div class="sub" style="margin-top:6px"><b>Cosa fai:</b> {e(p["azione"])}</div>'
         carta(corpo + f'<div style="margin-top:8px">{righe}</div>')
     md('<div class="foot">Le stime partono dall\'ultimo saldo eToro che mi hai mandato e non contano il cambio '
        'euro/dollaro e i costi notturni: il numero vero è sempre quello di eToro. '
-       'L\'ingresso è ricavato dallo stop (che è il prezzo d\'acquisto meno 20%).</div>')
+       'Il prezzo d\'acquisto è quello che mi hai scritto; se manca lo ricavo dallo stop '
+       '(prezzo d\'acquisto meno 10%).</div>')
 
 
 def vista_decisioni(dati, live, oggi, xbi_a):
