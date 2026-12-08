@@ -399,6 +399,15 @@ def semaforo(live, aperta):
         if col == "rosso" and raw != "rosso" and not (vs[i] < 25 and vs[i - 1] < 25):
             raw = "rosso"
         col = raw
+    # Regola del 05/12/2026 (approvata da Ettore, come semaforo.py): il verde vale solo con l'S&P 500 sopra
+    # la sua media di 200 giorni, altrimenti è giallo.
+    try:
+        spx = [c for _, c in storia("^GSPC", "2y")]
+        spx_sotto = len(spx) >= 200 and spx[-1] < fmean(spx[-200:])
+    except (RuntimeError, KeyError, TypeError, IndexError):
+        spx, spx_sotto = [], False
+    if col == "verde" and spx_sotto:
+        col = "giallo"
     out = {"uff": col, "giorno": comuni[-1][0], "vix": vs[-1], "xbi": xs[-1],
            "m50": fmean(xs[-50:]), "m200": fmean(xs[-200:]), "vix_ieri": vs[-1]}
     xl = (live.get("XBI") or {}).get("p")
@@ -406,6 +415,9 @@ def semaforo(live, aperta):
     if aperta and xl and vl:
         m50, m200 = fmean(xs[-49:] + [xl]), fmean(xs[-199:] + [xl])
         raw = colore(xl, m50, m200, vl)
+        spl = (live.get("^GSPC") or {}).get("p")
+        if raw == "verde" and len(spx) >= 200 and ((spl or spx[-1]) < fmean(spx[-199:] + [spl or spx[-1]])):
+            raw = "giallo"
         ora = raw
         if col == "rosso" and raw != "rosso" and not (vl < 25 and vs[-1] < 25):
             ora = "rosso"
@@ -1464,8 +1476,12 @@ def carta_radar(c, live, rosso):
         f'{e((NOMI_CTL_ALTRI if altri else NOMI_CTL).get(x.get("k")) or NOMI_CTL.get(x.get("k"), x.get("k")))}</span>'
         for x in c.get("controlli") or [])
     allarme = ""
+    giu = q.get("pct") if q.get("pct") is not None else c.get("var1g")
+    if giu is not None and giu <= -15:
+        allarme += (f'<div class="alert no" style="margin:8px 0 0"><b>Crollo del {it(abs(giu), 0)}% oggi.</b> '
+                    'Prima di qualsiasi acquisto va trovata la causa: scrivimi.</div>')
     if c.get("debole"):
-        allarme = ('<div class="alert no" style="margin:8px 0 0">Segnale di debolezza: scende mentre il suo settore '
+        allarme += ('<div class="alert no" style="margin:8px 0 0">Segnale di debolezza: scende mentre il suo settore '
                    'tiene. Se resta così quando si apre la finestra, non si compra.</div>')
     ordine = ""
     o = c.get("ordine")
@@ -1509,7 +1525,10 @@ def vista_radar(dati, live, oggi, s=None):
     if not lista:
         carta('<div class="sub">Il radar è in preparazione: arriva qui dopo il primo giro serale.</div>')
         return
-    colore = (s or {}).get("ora") or (s or {}).get("uff") or meta.get("semaforo")
+    # il colore ufficiale è quello delle 18 (semaforo.py); se adesso il mercato è in tempesta vale il rosso
+    colore = meta.get("semaforo") or (s or {}).get("uff")
+    if (s or {}).get("ora") == "rosso" or (s or {}).get("uff") == "rosso":
+        colore = "rosso"
     rosso = colore == "rosso"
     aperte = meta.get("aperte") or []
     massimo = meta.get("massimo") or 3
@@ -1601,7 +1620,7 @@ def pagina():
     tickers |= {o.get("titolo") for o in dati.get("operazioni", []) if not o.get("dataUscita")}
     if (st.session_state.get("vista") or "Oggi") == "Radar":
         tickers |= {c.get("ticker") for c in (dati.get("radar") or {}).get("lista") or []}
-    simboli = tuple(sorted({simbolo(t) for t in tickers if t} | {"XBI", "^VIX"}))
+    simboli = tuple(sorted({simbolo(t) for t in tickers if t} | {"XBI", "^VIX", "^GSPC"}))
 
     errore = None
     try:
