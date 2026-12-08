@@ -606,6 +606,68 @@ def decisioni(dati, oggi, giorni=150):
 
 
 # ---------------------------------------------------------------- viste
+def carta_tappe(dati, stima, live, oggi):
+    """Tappe con data, obiettivo e minimo: si vede se siamo in linea e se lo sforzo ripaga."""
+    stato, sto = dati.get("stato", {}), dati.get("storico", {})
+    tappe = stato.get("tappe") or []
+    part = sto.get("partenza") or {}
+    if not tappe or not part.get("data") or not part.get("valore"):
+        return
+    d0, v0, ritmo = dt.date.fromisoformat(part["data"]), part["valore"], stato.get("ritmo") or 0.05
+    oggi_d = dt.date.fromisoformat(oggi)
+    linea = lambda d: v0 * (1 + ritmo) ** ((d - d0).days / 30.44)
+    dl = linea(oggi_d)
+    diff = stima - dl
+    testo = (f'Linea di marcia oggi (+{ritmo * 100:.0f}% al mese da {eur(v0, 0)} del {data_breve(part["data"])}): '
+             f'<b>{eur(dl, 0)}</b>. Sei a {eur(stima, 0)}: <b class="{cls(diff)}">'
+             f'{"in anticipo" if diff >= 0 else "in ritardo"} di {eur(abs(diff), 0)}</b>.')
+    cf = stato.get("confronto") or {}
+    px = (live.get(cf.get("ticker") or "", {}) or {}).get("p")
+    if px and cf.get("prezzo"):
+        hold = v0 * px / cf["prezzo"]
+        testo += (f' Se avessi tenuto {e(cf["ticker"])} dal {data_breve(cf["data"])}: {eur(hold, 0)} '
+                  f'({"noi meglio" if stima >= hold else "meglio il biotech fermo"}).')
+    # grafico: linea obiettivo, minimi delle tappe, limite, valori veri
+    d1 = dt.date.fromisoformat(tappe[-1]["data"])
+    giorni = max(1, (d1 - d0).days)
+    lim = stato.get("limite") or 0
+    punti = [(dt.date.fromisoformat(x["data"]), x["valore"]) for x in sto.get("punti") or []
+             if x.get("data") and x["data"] >= part["data"] and x.get("valore")]
+    punti.append((oggi_d, stima))
+    alto = max([t["obiettivo"] for t in tappe] + [v for _, v in punti]) * 1.04
+    basso = min([lim] + [v for _, v in punti]) * 0.97
+    W, H, L, B = 320, 120, 4, 104
+    X = lambda d: L + (W - L - 34) * min(1, max(0, (d - d0).days / giorni))
+    Y = lambda v: 6 + (B - 6) * (alto - v) / (alto - basso)
+    obi = " ".join(f"{X(d0 + dt.timedelta(days=k)):.1f},{Y(linea(d0 + dt.timedelta(days=k))):.1f}"
+                   for k in range(0, giorni + 1, 7))
+    vere = " ".join(f"{X(d):.1f},{Y(v):.1f}" for d, v in punti)
+    svg = (f'<svg class="graf" viewBox="0 0 {W} {H}" role="img"><title>Obiettivo, minimi delle tappe e valori veri</title>'
+           f'<line x1="{L}" x2="{W - 34}" y1="{Y(lim):.1f}" y2="{Y(lim):.1f}" stroke="var(--no)" stroke-dasharray="3 3"/>'
+           f'<text x="{W - 32}" y="{Y(lim) + 3:.1f}" class="gtx">limite</text>'
+           f'<polyline points="{obi}" fill="none" stroke="var(--acc)" stroke-width="2"/>'
+           f'<text x="{W - 32}" y="{Y(linea(d1)) + 3:.1f}" class="gtx">+{ritmo * 100:.0f}%</text>')
+    for t in tappe:
+        x = X(dt.date.fromisoformat(t["data"]))
+        svg += (f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{Y(t["obiettivo"]):.1f}" y2="{Y(t["minimo"]):.1f}" '
+                f'stroke="var(--may)" stroke-width="2"/><circle cx="{x:.1f}" cy="{Y(t["minimo"]):.1f}" r="3" fill="var(--may)"/>'
+                f'<text x="{x:.1f}" y="{H - 2}" text-anchor="middle" class="gtx">{data_breve(t["data"])[:5]}</text>')
+    svg += (f'<polyline points="{vere}" fill="none" stroke="var(--ink)" stroke-width="2"/>'
+            f'<circle cx="{X(oggi_d):.1f}" cy="{Y(stima):.1f}" r="4" fill="var(--ink)"/></svg>')
+    righe = ""
+    for t in tappe:
+        dd = dt.date.fromisoformat(t["data"])
+        if dd < oggi_d:
+            esito = "passata ✓" if stima >= t["minimo"] else "sotto il minimo"
+        else:
+            esito = f"tra&nbsp;{(dd - oggi_d).days}&nbsp;g"
+        righe += riga(f'<b>{data_breve(t["data"])}</b> · obiettivo {eur(t["obiettivo"], 0)} · minimo {eur(t["minimo"], 0)}'
+                      f'<br><span class="sub">Se sei sotto il minimo: {e(t.get("seSotto"))}</span>', esito)
+    carta(f'<div class="eyebrow" style="margin-top:0">Tappe: siamo in linea?</div><div class="sub">{testo}</div>{svg}'
+          f'<div class="sub">Linea blu: obiettivo. Barre gialle: da obiettivo (in alto) a minimo (pallino) di ogni tappa. '
+          f'Linea nera: i valori veri. Sempre: sotto {eur(lim, 0)} niente nuovi acquisti.</div>{righe}')
+
+
 def vista_oggi(dati, live, s, cap, aperta, oggi, xbi_a):
     stato = dati.get("stato", {})
     limite = stato.get("limite", LIMITE_DEFAULT)
@@ -708,6 +770,7 @@ def vista_oggi(dati, live, s, cap, aperta, oggi, xbi_a):
               f'{eur(limite, 0)} · obiettivo {eur(obiettivo, 0)}</div>'
               f'<div class="bar"><span style="width:{quota * 100:.1f}%;background:{colb}"></span></div>'
               f'<div class="sub">{nota} Il numero vero è sempre quello di eToro.</div>')
+        carta_tappe(dati, stima, live, oggi)
 
     # prossimi ordini
     aperti = ordini_aperti(dati, oggi)
