@@ -606,6 +606,65 @@ def decisioni(dati, oggi, giorni=150):
 
 
 # ---------------------------------------------------------------- viste
+def carta_cruscotto(dati, live, oggi):
+    """Cruscotto: cosa si può comprare (radar + notizie di tutti i settori) e i 60 titoli sott'occhio."""
+    r = dati.get("radar") or {}
+    meta, lista = r.get("meta") or {}, r.get("lista") or []
+    if not lista:
+        return
+    per_tk = {c.get("ticker"): c for c in lista}
+    md('<div class="eyebrow">Cruscotto: cosa puoi comprare</div>')
+    righe = ""
+    for tk in meta.get("pronti") or []:
+        o = (per_tk.get(tk) or {}).get("ordine") or {}
+        righe += f'<div class="alert yes" style="margin:0 0 8px"><b>{e(tk)} pronto.</b> {e(o.get("testo") or "")}</div>'
+    if meta.get("pausaDomani"):
+        righe += f'<div class="sub">Domani niente acquisti: {e(meta["pausaDomani"])}.</div>'
+    for k, testo in (("coda", "In coda (se si libera un posto)"), ("aspetta", "Pronti appena finisce la pausa")):
+        if meta.get(k):
+            righe += riga(testo, ", ".join(e(t) for t in meta[k]))
+    sette = sorted((c for c in lista if c.get("stato") == "consigliato" and c.get("pronto") != "si"
+                    and not c.get("nelPiano")), key=lambda c: (c.get("entrata") or {}).get("da") or "9")[:4]
+    for c in sette:
+        da = (c.get("entrata") or {}).get("da")
+        righe += riga(f'<b>{e(c["ticker"])}</b> {c.get("punteggio")} · {e(c.get("gruppoNome") or "")}',
+                      f'compri dal {data_breve(da)[:5]}' if da else "–")
+    notizie = meta.get("notizie") or []
+    if notizie:
+        righe += '<div class="sub" style="margin-top:8px"><b>Dalle notizie (tutti i settori, scansione delle 17:40)</b></div>'
+        gruppi_n = {}
+        for n in notizie:
+            gruppi_n.setdefault((n.get("giorno"), n.get("settore"), n.get("decisione"), n.get("perche")), []).append(n)
+        for (gg, sett, dec, perche), ns in list(gruppi_n.items())[:4]:
+            dec = {"compra": "da comprare", "osserva": "osservo", "no": "scartata"}.get(dec, dec or "")
+            righe += riga(f'<b>{", ".join(e(n.get("ticker")) for n in ns)}</b> · {e(sett)} · {data_breve(gg)[:5]}'
+                          f'<br><span class="sub">{e(perche or ns[0].get("evento") or "")}</span>', e(dec))
+    if not righe:
+        righe = '<div class="sub">Oggi nessun titolo pronto: il radar riguarda tutto stasera alle 18.</div>'
+    carta(righe)
+
+    gruppi = meta.get("gruppi") or []
+    md(f'<div class="eyebrow">I {len(lista)} titoli sott\'occhio, settore per settore</div>')
+    html = ""
+    for g in gruppi:
+        sel = sorted((c for c in lista if c.get("gruppo") == g.get("k")), key=lambda c: -(c.get("punteggio") or 0))
+        if not sel:
+            continue
+        rr = ""
+        for c in sel:
+            q = live.get(simbolo(c["ticker"]), {})
+            px, pc = q.get("p") or c.get("prezzo"), q.get("pct")
+            quando = data_breve(c["data"])[:5] if c.get("data") else "senza data"
+            rr += riga(f'<b>{e(c["ticker"])}</b> {c.get("punteggio") or "–"} · {quando}'
+                       f'{" · in portafoglio" if c["ticker"] in (meta.get("aperte") or []) else ""}',
+                       f'{prezzo(px)} <span class="{cls(pc)}">{pct(pc)}</span>')
+        stato = {"freddo": " · settore freddo", "caldo": " · settore caldo"}.get(g.get("stato") or "", "")
+        html += (f'<details class="sk"><summary>{e(g.get("nome"))} · {len(sel)} titoli, '
+                 f'{g.get("consigliati", 0)} sopra 70{stato}</summary>{rr}</details>')
+    carta(html + '<div class="sub" style="margin-top:6px">Numero = punteggio, poi la data dell\'evento. '
+                 'Le schede complete sono in Radar e in Titolo.</div>')
+
+
 def carta_tappe(dati, stima, live, oggi):
     """Tappe con data, obiettivo e minimo: si vede se siamo in linea e se lo sforzo ripaga."""
     stato, sto = dati.get("stato", {}), dati.get("storico", {})
@@ -654,7 +713,14 @@ def carta_tappe(dati, stima, live, oggi):
                 f'<text x="{x:.1f}" y="{H - 2}" text-anchor="middle" class="gtx">{data_breve(t["data"])[:5]}</text>')
     svg += (f'<polyline points="{vere}" fill="none" stroke="var(--ink)" stroke-width="2"/>'
             f'<circle cx="{X(oggi_d):.1f}" cy="{Y(stima):.1f}" r="4" fill="var(--ink)"/></svg>')
-    righe = ""
+    ven = oggi_d + dt.timedelta(days=(4 - oggi_d.weekday()) % 7)
+    sett = (1 + ritmo) ** (7 / 30.44) - 1
+    testo_s = (f'<b>Questa settimana:</b> obiettivo <b>{eur(linea(ven), 0)}</b> entro {giorno(ven.isoformat())} '
+               f'(+{sett * 100:.1f}% a settimana). Sei a {eur(stima, 0)}: '
+               f'<b class="{cls(stima - linea(ven))}">{eur(stima - linea(ven), 0, segno=True)}</b>.')
+    righe = "".join(riga(f'{giorno((ven + dt.timedelta(days=7 * k)).isoformat())}', eur(linea(ven + dt.timedelta(days=7 * k)), 0))
+                     for k in range(1, 5))
+    righe += '<div class="eyebrow" style="margin:12px 0 4px">Verifiche grandi</div>'
     for t in tappe:
         dd = dt.date.fromisoformat(t["data"])
         if dd < oggi_d:
@@ -663,7 +729,8 @@ def carta_tappe(dati, stima, live, oggi):
             esito = f"tra&nbsp;{(dd - oggi_d).days}&nbsp;g"
         righe += riga(f'<b>{data_breve(t["data"])}</b> · obiettivo {eur(t["obiettivo"], 0)} · minimo {eur(t["minimo"], 0)}'
                       f'<br><span class="sub">Se sei sotto il minimo: {e(t.get("seSotto"))}</span>', esito)
-    carta(f'<div class="eyebrow" style="margin-top:0">Tappe: siamo in linea?</div><div class="sub">{testo}</div>{svg}'
+    carta(f'<div class="eyebrow" style="margin-top:0">Tappe: siamo in linea?</div>'
+          f'<div class="sub" style="margin-bottom:6px">{testo_s}</div><div class="sub">{testo}</div>{svg}'
           f'<div class="sub">Linea blu: obiettivo. Barre gialle: da obiettivo (in alto) a minimo (pallino) di ogni tappa. '
           f'Linea nera: i valori veri. Sempre: sotto {eur(lim, 0)} niente nuovi acquisti.</div>{righe}')
 
@@ -747,6 +814,7 @@ def vista_oggi(dati, live, s, cap, aperta, oggi, xbi_a):
 
     for tipo, testo in avvisi:
         avviso(testo, tipo)
+    carta_cruscotto(dati, live, oggi)
 
     # capitale
     if cap:
@@ -1764,7 +1832,7 @@ def pagina():
     tickers |= {c.get("ticker") for c in lista_consigliati(dati)}
     tickers |= {c.get("ticker") for c in ordini_aperti(dati, oggi) + decisioni(dati, oggi)}
     tickers |= {o.get("titolo") for o in dati.get("operazioni", []) if not o.get("dataUscita")}
-    if (st.session_state.get("vista") or "Oggi") in ("Radar", "Titolo"):
+    if (st.session_state.get("vista") or "Oggi") in ("Oggi", "Radar", "Titolo"):
         tickers |= {c.get("ticker") for c in (dati.get("radar") or {}).get("lista") or []}
     simboli = tuple(sorted({simbolo(t) for t in tickers if t} | {"XBI", "^VIX", "^GSPC"}))
 
