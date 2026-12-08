@@ -606,6 +606,68 @@ def decisioni(dati, oggi, giorni=150):
 
 
 # ---------------------------------------------------------------- viste
+def carta_tappe(dati, stima, live, oggi):
+    """Tappe con data, obiettivo e minimo: si vede se siamo in linea e se lo sforzo ripaga."""
+    stato, sto = dati.get("stato", {}), dati.get("storico", {})
+    tappe = stato.get("tappe") or []
+    part = sto.get("partenza") or {}
+    if not tappe or not part.get("data") or not part.get("valore"):
+        return
+    d0, v0, ritmo = dt.date.fromisoformat(part["data"]), part["valore"], stato.get("ritmo") or 0.05
+    oggi_d = dt.date.fromisoformat(oggi)
+    linea = lambda d: v0 * (1 + ritmo) ** ((d - d0).days / 30.44)
+    dl = linea(oggi_d)
+    diff = stima - dl
+    testo = (f'Linea di marcia oggi (+{ritmo * 100:.0f}% al mese da {eur(v0, 0)} del {data_breve(part["data"])}): '
+             f'<b>{eur(dl, 0)}</b>. Sei a {eur(stima, 0)}: <b class="{cls(diff)}">'
+             f'{"in anticipo" if diff >= 0 else "in ritardo"} di {eur(abs(diff), 0)}</b>.')
+    cf = stato.get("confronto") or {}
+    px = (live.get(cf.get("ticker") or "", {}) or {}).get("p")
+    if px and cf.get("prezzo"):
+        hold = v0 * px / cf["prezzo"]
+        testo += (f' Se avessi tenuto {e(cf["ticker"])} dal {data_breve(cf["data"])}: {eur(hold, 0)} '
+                  f'({"noi meglio" if stima >= hold else "meglio il biotech fermo"}).')
+    # grafico: linea obiettivo, minimi delle tappe, limite, valori veri
+    d1 = dt.date.fromisoformat(tappe[-1]["data"])
+    giorni = max(1, (d1 - d0).days)
+    lim = stato.get("limite") or 0
+    punti = [(dt.date.fromisoformat(x["data"]), x["valore"]) for x in sto.get("punti") or []
+             if x.get("data") and x["data"] >= part["data"] and x.get("valore")]
+    punti.append((oggi_d, stima))
+    alto = max([t["obiettivo"] for t in tappe] + [v for _, v in punti]) * 1.04
+    basso = min([lim] + [v for _, v in punti]) * 0.97
+    W, H, L, B = 320, 120, 4, 104
+    X = lambda d: L + (W - L - 34) * min(1, max(0, (d - d0).days / giorni))
+    Y = lambda v: 6 + (B - 6) * (alto - v) / (alto - basso)
+    obi = " ".join(f"{X(d0 + dt.timedelta(days=k)):.1f},{Y(linea(d0 + dt.timedelta(days=k))):.1f}"
+                   for k in range(0, giorni + 1, 7))
+    vere = " ".join(f"{X(d):.1f},{Y(v):.1f}" for d, v in punti)
+    svg = (f'<svg class="graf" viewBox="0 0 {W} {H}" role="img"><title>Obiettivo, minimi delle tappe e valori veri</title>'
+           f'<line x1="{L}" x2="{W - 34}" y1="{Y(lim):.1f}" y2="{Y(lim):.1f}" stroke="var(--no)" stroke-dasharray="3 3"/>'
+           f'<text x="{W - 32}" y="{Y(lim) + 3:.1f}" class="gtx">limite</text>'
+           f'<polyline points="{obi}" fill="none" stroke="var(--acc)" stroke-width="2"/>'
+           f'<text x="{W - 32}" y="{Y(linea(d1)) + 3:.1f}" class="gtx">+{ritmo * 100:.0f}%</text>')
+    for t in tappe:
+        x = X(dt.date.fromisoformat(t["data"]))
+        svg += (f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{Y(t["obiettivo"]):.1f}" y2="{Y(t["minimo"]):.1f}" '
+                f'stroke="var(--may)" stroke-width="2"/><circle cx="{x:.1f}" cy="{Y(t["minimo"]):.1f}" r="3" fill="var(--may)"/>'
+                f'<text x="{x:.1f}" y="{H - 2}" text-anchor="middle" class="gtx">{data_breve(t["data"])[:5]}</text>')
+    svg += (f'<polyline points="{vere}" fill="none" stroke="var(--ink)" stroke-width="2"/>'
+            f'<circle cx="{X(oggi_d):.1f}" cy="{Y(stima):.1f}" r="4" fill="var(--ink)"/></svg>')
+    righe = ""
+    for t in tappe:
+        dd = dt.date.fromisoformat(t["data"])
+        if dd < oggi_d:
+            esito = "passata ✓" if stima >= t["minimo"] else "sotto il minimo"
+        else:
+            esito = f"tra&nbsp;{(dd - oggi_d).days}&nbsp;g"
+        righe += riga(f'<b>{data_breve(t["data"])}</b> · obiettivo {eur(t["obiettivo"], 0)} · minimo {eur(t["minimo"], 0)}'
+                      f'<br><span class="sub">Se sei sotto il minimo: {e(t.get("seSotto"))}</span>', esito)
+    carta(f'<div class="eyebrow" style="margin-top:0">Tappe: siamo in linea?</div><div class="sub">{testo}</div>{svg}'
+          f'<div class="sub">Linea blu: obiettivo. Barre gialle: da obiettivo (in alto) a minimo (pallino) di ogni tappa. '
+          f'Linea nera: i valori veri. Sempre: sotto {eur(lim, 0)} niente nuovi acquisti.</div>{righe}')
+
+
 def vista_oggi(dati, live, s, cap, aperta, oggi, xbi_a):
     stato = dati.get("stato", {})
     limite = stato.get("limite", LIMITE_DEFAULT)
@@ -708,6 +770,7 @@ def vista_oggi(dati, live, s, cap, aperta, oggi, xbi_a):
               f'{eur(limite, 0)} · obiettivo {eur(obiettivo, 0)}</div>'
               f'<div class="bar"><span style="width:{quota * 100:.1f}%;background:{colb}"></span></div>'
               f'<div class="sub">{nota} Il numero vero è sempre quello di eToro.</div>')
+        carta_tappe(dati, stima, live, oggi)
 
     # prossimi ordini
     aperti = ordini_aperti(dati, oggi)
@@ -1598,7 +1661,90 @@ if not file_dati():
     st.error("Mancano i dati del piano (dati.json, o dati.enc con la chiave in Secrets): chiedi a Claude.")
     st.stop()
 
-VISTE = ["Oggi", "Radar", "Risultati", "Calendario", "Decisioni", "Consigliati", "Posizioni", "Ribasso", "News"]
+def vista_titolo(dati, live, oggi, s=None):
+    """Scheda di un titolo: posizione, date importanti, perché, parametri, quadro, grafico, operazioni fatte."""
+    titoli, pos = dati.get("titoli", {}), dati.get("posizioni", {})
+    radar = {c.get("ticker"): c for c in (dati.get("radar") or {}).get("lista") or []}
+    scelta = list(pos) + [t for t in titoli if t not in pos] + sorted(t for t in radar if t not in pos and t not in titoli)
+    if not scelta:
+        carta('<div class="sub">Nessun titolo da mostrare.</div>')
+        return
+    nomi = {t: (titoli.get(t) or {}).get("nome") or (radar.get(t) or {}).get("nome") or "" for t in scelta}
+    if st.session_state.get("titolo_scelto") not in scelta:
+        st.session_state["titolo_scelto"] = scelta[0]
+    tk = st.selectbox("Titolo", scelta, key="titolo_scelto",
+                      format_func=lambda t: f'{t} · {nomi[t]}{" · in portafoglio" if t in pos else ""}')
+    t, c, p = titoli.get(tk) or {}, radar.get(tk), pos.get(tk)
+    sym = simbolo(tk)
+    q = live.get(sym, {})
+    righe, extra = "", ""
+    if p:
+        ing, lv = num_da_testo(p.get("ingresso")), p.get("leva") or 2
+        prz = q.get("p") or (c or {}).get("prezzo")
+        righe += riga("Comprata", f'{giorno(p.get("dataAcquisto"))} a {e(p.get("ingresso"))}, x{lv}')
+        righe += riga("Stop · take profit", f'{e(p.get("stop"))} · {e(p.get("takeProfit"))}')
+        if ing and prz:
+            g = (prz / ing - 1) * lv * 100
+            righe += riga("Su eToro adesso (stima)", pct(g), cls(g))
+            if g >= 20:
+                extra += (f'<div class="alert yes" style="margin:8px 0 0">Sei al {pct(g)} su eToro: dal +20-25% puoi '
+                          f'incassare tutto e valutare il rientro se poi scende (tua regola del 08/12).</div>')
+        if p.get("azione"):
+            extra += f'<p class="sub" style="margin-top:8px">{e(p["azione"])}</p>'
+    tag = '<span class="tag yes">in portafoglio</span>' if p else ""
+    if c and c.get("punteggio") is not None:
+        tag += f'<span class="tag acc">punteggio {c["punteggio"]}</span>'
+    carta(f'{testa_titolo(tk, nomi[tk], q, sym)}<div class="sub" style="margin-top:6px">'
+          f'{e(t.get("malattia") or (c or {}).get("settore") or "")}{tag}</div>'
+          f'<div style="margin-top:6px">{righe}</div>{extra}')
+
+    date = [(d.get("data"), d.get("cosa"), "evento") for d in t.get("decisioni") or []]
+    if c and c.get("data") and not date:
+        date.append((c["data"], c.get("evento") or "evento", "evento"))
+    date += [(r.get("data"), r.get("titolo"), "fatto" if r.get("fatto") else "piano")
+             for r in dati.get("calendario", []) if r.get("ticker") == tk and r.get("tipo") == "ordine"]
+    if c and c.get("trimestrale"):
+        date.append((str(c["trimestrale"])[:10], "Conti trimestrali (solo informazione)", "info"))
+    if date:
+        md('<div class="eyebrow">Date importanti</div>')
+        r_d = ""
+        for d, cosa, tipo in sorted((x for x in date if x[0]), key=lambda x: x[0]):
+            gg = (dt.date.fromisoformat(d[:10]) - dt.date.fromisoformat(oggi)).days
+            quando = "fatto&nbsp;✓" if tipo == "fatto" else (f"tra&nbsp;{gg}&nbsp;g" if gg > 0 else ("oggi" if gg == 0 else "passato"))
+            stile = "up" if tipo == "evento" else ("" if gg >= 0 else "k")
+            r_d += riga(f'{giorno(d[:10])} · {e(cosa)}', quando, stile)
+        carta(r_d)
+
+    sk = scheda_titolo({k: v for k, v in t.items() if not (p and k == "cosaFai")}).replace('<details class="sk">', '<details class="sk" open>')
+    if sk:
+        md('<div class="eyebrow">Perché il catalyst e i 5 controlli</div>')
+        carta(sk)
+    if c:
+        md('<div class="eyebrow">Quadro dal radar: grafico, numeri, punteggio</div>')
+        colore = (dati.get("radar") or {}).get("meta", {}).get("semaforo") or (s or {}).get("uff")
+        carta_radar(c, live, colore == "rosso" or (s or {}).get("ora") == "rosso")
+
+    ops = [r for r in righe_risultati(dati, live) if r["titolo"] == tk]
+    if ops:
+        md('<div class="eyebrow">Operazioni fatte su questo titolo</div>')
+        r_o = ""
+        for r in sorted(ops, key=lambda r: r["entrata"] or "", reverse=True):
+            periodo = f'{data_breve(r["entrata"])} → {data_breve(r["uscita"]) if r["uscita"] else "aperta"}'
+            r_o += riga(f'{periodo} · {eur(r["importo"], 0)} x{r["leva"]}',
+                        eur(r["ris"], segno=True) if r["ris"] is not None else "–", cls(r["ris"] or 0))
+        tot = sum(r["ris"] for r in ops if r["ris"] is not None and r["stato"] == "chiusa")
+        carta(r_o + f'<div class="sub" style="margin-top:6px">Chiuse in tutto: {eur(tot, segno=True)}.</div>')
+
+    news = [n for n in dati.get("news", []) if tk in (n.get("titolo") or "") or f" {tk} " in f' {n.get("testo") or ""} ']
+    if news:
+        md('<div class="eyebrow">Ultime notizie</div>')
+        corto = lambda x: x if len(x) <= 240 else x[:240].rsplit(" ", 1)[0] + "…"
+        carta("".join(f'<div class="sub" style="margin:4px 0 8px"><b>{giorno(n.get("data"))}</b> · '
+                      f'{e(n.get("titolo"))}. {e(corto(n.get("testo") or ""))}</div>'
+                      for n in sorted(news, key=lambda n: n.get("data") or "", reverse=True)[:3]))
+
+
+VISTE = ["Oggi", "Radar", "Titolo", "Risultati", "Calendario", "Decisioni", "Consigliati", "Posizioni", "Ribasso", "News"]
 if st.session_state.get("vista") not in VISTE:
     st.session_state["vista"] = "Oggi"
 st.segmented_control("Sezione", VISTE, key="vista", label_visibility="collapsed")
@@ -1618,7 +1764,7 @@ def pagina():
     tickers |= {c.get("ticker") for c in lista_consigliati(dati)}
     tickers |= {c.get("ticker") for c in ordini_aperti(dati, oggi) + decisioni(dati, oggi)}
     tickers |= {o.get("titolo") for o in dati.get("operazioni", []) if not o.get("dataUscita")}
-    if (st.session_state.get("vista") or "Oggi") == "Radar":
+    if (st.session_state.get("vista") or "Oggi") in ("Radar", "Titolo"):
         tickers |= {c.get("ticker") for c in (dati.get("radar") or {}).get("lista") or []}
     simboli = tuple(sorted({simbolo(t) for t in tickers if t} | {"XBI", "^VIX", "^GSPC"}))
 
@@ -1660,6 +1806,8 @@ def pagina():
         vista_consigliati(dati, live, oggi, xbi_a, s, cap)
     elif vista == "Radar":
         vista_radar(dati, live, oggi, s)
+    elif vista == "Titolo":
+        vista_titolo(dati, live, oggi, s)
     else:
         vista_ribasso(dati, live, xbi_a)
 
