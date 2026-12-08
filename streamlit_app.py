@@ -1598,7 +1598,90 @@ if not file_dati():
     st.error("Mancano i dati del piano (dati.json, o dati.enc con la chiave in Secrets): chiedi a Claude.")
     st.stop()
 
-VISTE = ["Oggi", "Radar", "Risultati", "Calendario", "Decisioni", "Consigliati", "Posizioni", "Ribasso", "News"]
+def vista_titolo(dati, live, oggi, s=None):
+    """Scheda di un titolo: posizione, date importanti, perché, parametri, quadro, grafico, operazioni fatte."""
+    titoli, pos = dati.get("titoli", {}), dati.get("posizioni", {})
+    radar = {c.get("ticker"): c for c in (dati.get("radar") or {}).get("lista") or []}
+    scelta = list(pos) + [t for t in titoli if t not in pos] + sorted(t for t in radar if t not in pos and t not in titoli)
+    if not scelta:
+        carta('<div class="sub">Nessun titolo da mostrare.</div>')
+        return
+    nomi = {t: (titoli.get(t) or {}).get("nome") or (radar.get(t) or {}).get("nome") or "" for t in scelta}
+    if st.session_state.get("titolo_scelto") not in scelta:
+        st.session_state["titolo_scelto"] = scelta[0]
+    tk = st.selectbox("Titolo", scelta, key="titolo_scelto",
+                      format_func=lambda t: f'{t} · {nomi[t]}{" · in portafoglio" if t in pos else ""}')
+    t, c, p = titoli.get(tk) or {}, radar.get(tk), pos.get(tk)
+    sym = simbolo(tk)
+    q = live.get(sym, {})
+    righe, extra = "", ""
+    if p:
+        ing, lv = num_da_testo(p.get("ingresso")), p.get("leva") or 2
+        prz = q.get("p") or (c or {}).get("prezzo")
+        righe += riga("Comprata", f'{giorno(p.get("dataAcquisto"))} a {e(p.get("ingresso"))}, x{lv}')
+        righe += riga("Stop · take profit", f'{e(p.get("stop"))} · {e(p.get("takeProfit"))}')
+        if ing and prz:
+            g = (prz / ing - 1) * lv * 100
+            righe += riga("Su eToro adesso (stima)", pct(g), cls(g))
+            if g >= 20:
+                extra += (f'<div class="alert yes" style="margin:8px 0 0">Sei al {pct(g)} su eToro: dal +20-25% puoi '
+                          f'incassare tutto e valutare il rientro se poi scende (tua regola del 08/12).</div>')
+        if p.get("azione"):
+            extra += f'<p class="sub" style="margin-top:8px">{e(p["azione"])}</p>'
+    tag = '<span class="tag yes">in portafoglio</span>' if p else ""
+    if c and c.get("punteggio") is not None:
+        tag += f'<span class="tag acc">punteggio {c["punteggio"]}</span>'
+    carta(f'{testa_titolo(tk, nomi[tk], q, sym)}<div class="sub" style="margin-top:6px">'
+          f'{e(t.get("malattia") or (c or {}).get("settore") or "")}{tag}</div>'
+          f'<div style="margin-top:6px">{righe}</div>{extra}')
+
+    date = [(d.get("data"), d.get("cosa"), "evento") for d in t.get("decisioni") or []]
+    if c and c.get("data") and not date:
+        date.append((c["data"], c.get("evento") or "evento", "evento"))
+    date += [(r.get("data"), r.get("titolo"), "fatto" if r.get("fatto") else "piano")
+             for r in dati.get("calendario", []) if r.get("ticker") == tk and r.get("tipo") == "ordine"]
+    if c and c.get("trimestrale"):
+        date.append((str(c["trimestrale"])[:10], "Conti trimestrali (solo informazione)", "info"))
+    if date:
+        md('<div class="eyebrow">Date importanti</div>')
+        r_d = ""
+        for d, cosa, tipo in sorted((x for x in date if x[0]), key=lambda x: x[0]):
+            gg = (dt.date.fromisoformat(d[:10]) - dt.date.fromisoformat(oggi)).days
+            quando = "fatto&nbsp;✓" if tipo == "fatto" else (f"tra&nbsp;{gg}&nbsp;g" if gg > 0 else ("oggi" if gg == 0 else "passato"))
+            stile = "up" if tipo == "evento" else ("" if gg >= 0 else "k")
+            r_d += riga(f'{giorno(d[:10])} · {e(cosa)}', quando, stile)
+        carta(r_d)
+
+    sk = scheda_titolo({k: v for k, v in t.items() if not (p and k == "cosaFai")}).replace('<details class="sk">', '<details class="sk" open>')
+    if sk:
+        md('<div class="eyebrow">Perché il catalyst e i 5 controlli</div>')
+        carta(sk)
+    if c:
+        md('<div class="eyebrow">Quadro dal radar: grafico, numeri, punteggio</div>')
+        colore = (dati.get("radar") or {}).get("meta", {}).get("semaforo") or (s or {}).get("uff")
+        carta_radar(c, live, colore == "rosso" or (s or {}).get("ora") == "rosso")
+
+    ops = [r for r in righe_risultati(dati, live) if r["titolo"] == tk]
+    if ops:
+        md('<div class="eyebrow">Operazioni fatte su questo titolo</div>')
+        r_o = ""
+        for r in sorted(ops, key=lambda r: r["entrata"] or "", reverse=True):
+            periodo = f'{data_breve(r["entrata"])} → {data_breve(r["uscita"]) if r["uscita"] else "aperta"}'
+            r_o += riga(f'{periodo} · {eur(r["importo"], 0)} x{r["leva"]}',
+                        eur(r["ris"], segno=True) if r["ris"] is not None else "–", cls(r["ris"] or 0))
+        tot = sum(r["ris"] for r in ops if r["ris"] is not None and r["stato"] == "chiusa")
+        carta(r_o + f'<div class="sub" style="margin-top:6px">Chiuse in tutto: {eur(tot, segno=True)}.</div>')
+
+    news = [n for n in dati.get("news", []) if tk in (n.get("titolo") or "") or f" {tk} " in f' {n.get("testo") or ""} ']
+    if news:
+        md('<div class="eyebrow">Ultime notizie</div>')
+        corto = lambda x: x if len(x) <= 240 else x[:240].rsplit(" ", 1)[0] + "…"
+        carta("".join(f'<div class="sub" style="margin:4px 0 8px"><b>{giorno(n.get("data"))}</b> · '
+                      f'{e(n.get("titolo"))}. {e(corto(n.get("testo") or ""))}</div>'
+                      for n in sorted(news, key=lambda n: n.get("data") or "", reverse=True)[:3]))
+
+
+VISTE = ["Oggi", "Radar", "Titolo", "Risultati", "Calendario", "Decisioni", "Consigliati", "Posizioni", "Ribasso", "News"]
 if st.session_state.get("vista") not in VISTE:
     st.session_state["vista"] = "Oggi"
 st.segmented_control("Sezione", VISTE, key="vista", label_visibility="collapsed")
@@ -1618,7 +1701,7 @@ def pagina():
     tickers |= {c.get("ticker") for c in lista_consigliati(dati)}
     tickers |= {c.get("ticker") for c in ordini_aperti(dati, oggi) + decisioni(dati, oggi)}
     tickers |= {o.get("titolo") for o in dati.get("operazioni", []) if not o.get("dataUscita")}
-    if (st.session_state.get("vista") or "Oggi") == "Radar":
+    if (st.session_state.get("vista") or "Oggi") in ("Radar", "Titolo"):
         tickers |= {c.get("ticker") for c in (dati.get("radar") or {}).get("lista") or []}
     simboli = tuple(sorted({simbolo(t) for t in tickers if t} | {"XBI", "^VIX", "^GSPC"}))
 
@@ -1660,6 +1743,8 @@ def pagina():
         vista_consigliati(dati, live, oggi, xbi_a, s, cap)
     elif vista == "Radar":
         vista_radar(dati, live, oggi, s)
+    elif vista == "Titolo":
+        vista_titolo(dati, live, oggi, s)
     else:
         vista_ribasso(dati, live, xbi_a)
 
