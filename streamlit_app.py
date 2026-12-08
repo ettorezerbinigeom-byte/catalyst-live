@@ -147,6 +147,12 @@ details.sk p{margin:6px 0 0;font-size:.9rem;line-height:1.45;}
 .m.si{background:var(--yes-s);color:var(--yes);} .m.no{background:var(--no-s);color:var(--no);}
 .m.dubbio{background:var(--may-s);color:var(--may);} .m.nd{background:var(--sf2);color:var(--mut);border:1px dashed var(--line);}
 a.fonte{font-size:.84rem;}
+svg.graf{display:block;width:100%;height:96px;margin:8px 0 4px;overflow:visible;}
+svg.graf .gtx{font-family:var(--mono);font-size:9px;fill:var(--mut);}
+.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;}
+.chip{font-size:.72rem;font-weight:700;padding:2px 7px;border-radius:7px;white-space:nowrap;}
+.chip.si{background:var(--yes-s);color:var(--yes);} .chip.no{background:var(--no-s);color:var(--no);}
+.chip.dubbio{background:var(--may-s);color:var(--may);} .chip.nd{background:var(--sf2);color:var(--mut);border:1px dashed var(--line);}
 </style>""", unsafe_allow_html=True)
 
 
@@ -393,6 +399,15 @@ def semaforo(live, aperta):
         if col == "rosso" and raw != "rosso" and not (vs[i] < 25 and vs[i - 1] < 25):
             raw = "rosso"
         col = raw
+    # Regola del 05/12/2026 (approvata da Ettore, come semaforo.py): il verde vale solo con l'S&P 500 sopra
+    # la sua media di 200 giorni, altrimenti è giallo.
+    try:
+        spx = [c for _, c in storia("^GSPC", "2y")]
+        spx_sotto = len(spx) >= 200 and spx[-1] < fmean(spx[-200:])
+    except (RuntimeError, KeyError, TypeError, IndexError):
+        spx, spx_sotto = [], False
+    if col == "verde" and spx_sotto:
+        col = "giallo"
     out = {"uff": col, "giorno": comuni[-1][0], "vix": vs[-1], "xbi": xs[-1],
            "m50": fmean(xs[-50:]), "m200": fmean(xs[-200:]), "vix_ieri": vs[-1]}
     xl = (live.get("XBI") or {}).get("p")
@@ -400,6 +415,9 @@ def semaforo(live, aperta):
     if aperta and xl and vl:
         m50, m200 = fmean(xs[-49:] + [xl]), fmean(xs[-199:] + [xl])
         raw = colore(xl, m50, m200, vl)
+        spl = (live.get("^GSPC") or {}).get("p")
+        if raw == "verde" and len(spx) >= 200 and ((spl or spx[-1]) < fmean(spx[-199:] + [spl or spx[-1]])):
+            raw = "giallo"
         ora = raw
         if col == "rosso" and raw != "rosso" and not (vl < 25 and vs[-1] < 25):
             ora = "rosso"
@@ -619,6 +637,10 @@ def vista_oggi(dati, live, s, cap, aperta, oggi, xbi_a):
         if p and tp and p >= tp:
             avvisi.append(("yes", f"<b>{tk} ha toccato il take profit</b> ({prezzo(tp)}): "
                                   "eToro dovrebbe averla chiusa, controlla."))
+    rm = (dati.get("radar") or {}).get("meta") or {}
+    if rm.get("pronti"):
+        avvisi.append(("yes", f"<b>Radar: {', '.join(e(t) for t in rm['pronti'])} pronto per "
+                              f"{giorno(rm.get('domani') or oggi)}</b>. L'ordine è nella scheda Radar."))
     for c in decisioni(dati, oggi, 30):
         tk = c.get("ticker")
         if tk in dati.get("posizioni", {}):
@@ -1315,6 +1337,260 @@ def vista_consigliati(dati, live, oggi, xbi_a=None, s=None, cap=None):
            f'e ogni 3 giorni. Prezzi e salita qui sopra sono in tempo reale.</div>')
 
 
+# ---------------------------------------------------------------- radar (60 titoli, ogni sera)
+# Dati: dati["radar"] = {"meta": ..., "lista": [...]}, scritto ogni sera da /mnt/project-files/radar/radar.py
+# (thread "Rendere dinamico il metodo catalyst", 08/12/2026).
+ESITO_ICONA = {"si": ("si", "✓"), "dubbio": ("dubbio", "?"), "no": ("no", "✗"), "nd": ("nd", "–")}
+NOMI_CTL = {"fase3": "Fase 3", "fda": "Nessun no FDA", "prior": "Priorità", "cassa": "Cassa 2 anni",
+            "salita": "Salita <50%"}
+NOMI_CTL_ALTRI = {"fase3": "Prova riuscita", "fda": "Nessun no ente", "prior": "Strada veloce"}
+STATO_RADAR = {"consigliato": ("yes", "consigliato"), "da valutare": ("may", "da valutare"),
+               "solo osservo": ("", "solo da osservare"), "scartato": ("no", "fuori tempo")}
+
+
+def grafico_radar(c, p_live=None):
+    """Prezzo degli ultimi 6 mesi e, a destra, il tempo che manca all'evento:
+    banda blu = finestra per comprare, linea tratteggiata = giorno di vendita, linea piena = evento."""
+    se = c.get("serie") or {}
+    cl = list(se.get("c") or [])
+    if len(cl) < 5 or not se.get("dn"):
+        return ""
+    if p_live and abs(p_live / cl[-1] - 1) > 0.0005:
+        cl = cl + [p_live]
+    n = len(cl) - 1
+    dn = dt.date.fromisoformat(se["dn"])
+
+    def seduta(iso):
+        try:
+            d = dt.date.fromisoformat(iso[:10])
+        except (TypeError, ValueError):
+            return None
+        return n + sedute_usa(dn, d) if d > dn else None
+
+    ev = seduta(c["data"]) if c.get("data") else None
+    fut = (ev + 4) if ev is not None else n + 3
+    W, H, pl, pr, pt, pb = 320, 96, 4, 4, 12, 14
+    tot = max(fut, n + 1)
+
+    def x(i):
+        return pl + i / tot * (W - pl - pr)
+    lo, hi = min(cl), max(cl)
+    if hi - lo < 1e-9:
+        hi = lo * 1.01 + 1e-9
+    marg = (hi - lo) * 0.08
+
+    def y(v):
+        return pt + (hi + marg - v) / (hi - lo + 2 * marg) * (H - pt - pb)
+    parti = []
+    en = c.get("entrata") or {}
+    a, b = seduta(en.get("da", "")) if en else None, seduta(en.get("entro", "")) if en else None
+    if a is not None and b is not None:
+        parti.append(f'<rect x="{x(a):.1f}" y="{pt}" width="{max(x(b) - x(a), 2):.1f}" height="{H - pt - pb}" '
+                     f'fill="var(--acc-s)" rx="3"/>'
+                     f'<text x="{(x(a) + x(b)) / 2:.1f}" y="{pt - 3}" text-anchor="middle" class="gtx">compra</text>')
+    elif c.get("finestra") == "aperta":
+        parti.append(f'<rect x="{x(n) - 2:.1f}" y="{pt}" width="4" height="{H - pt - pb}" fill="var(--acc-s)"/>')
+    u = seduta(c.get("uscita") or "")
+    if u is not None:
+        parti.append(f'<line x1="{x(u):.1f}" x2="{x(u):.1f}" y1="{pt}" y2="{H - pb}" stroke="var(--may)" '
+                     f'stroke-width="1.5" stroke-dasharray="3 3"/>')
+    if ev is not None:
+        lab = "FDA" if c.get("tipo", "fda") == "fda" else "evento"
+        parti.append(f'<line x1="{x(ev):.1f}" x2="{x(ev):.1f}" y1="{pt}" y2="{H - pb}" stroke="var(--ink)" stroke-width="1.5"/>'
+                     f'<text x="{min(x(ev), W - 22):.1f}" y="{H - 3}" text-anchor="middle" class="gtx">{lab} {giorno(c["data"])[4:]}</text>')
+    vicino = ev is not None and x(ev) - x(n) < 46  # l'etichetta dell'evento coprirebbe "oggi"
+    parti.append(f'<line x1="{x(n):.1f}" x2="{x(n):.1f}" y1="{pt}" y2="{H - pb}" stroke="var(--line)" stroke-dasharray="2 2"/>'
+                 + ("" if vicino else f'<text x="{x(n):.1f}" y="{H - 3}" text-anchor="{"end" if ev is None else "middle"}" '
+                                     f'class="gtx">oggi</text>'))
+    pts = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in enumerate(cl))
+    parti.append(f'<polyline points="{pts}" fill="none" stroke="var(--acc)" stroke-width="2" '
+                 f'stroke-linejoin="round" stroke-linecap="round"/>'
+                 f'<circle cx="{x(n):.1f}" cy="{y(cl[-1]):.1f}" r="3.5" fill="var(--acc)" stroke="var(--sf)" stroke-width="2"/>')
+    parti.append(f'<text x="{pl + 1}" y="{y(hi) - 2:.1f}" class="gtx">{prezzo(hi)}</text>'
+                 f'<text x="{pl + 1}" y="{y(lo) + 9:.1f}" class="gtx">{prezzo(lo)}</text>')
+    titolo = (f'{c.get("ticker")}: da {prezzo(cl[0])} a {prezzo(cl[-1])} in 6 mesi'
+              + (f'; finestra per comprare {giorno(en["da"])}-{giorno(en["entro"])}' if en.get("da") else "")
+              + (f'; vendi entro {giorno(c["uscita"])}' if c.get("uscita") else "")
+              + (f'; evento {giorno(c["data"])}' if c.get("data") else ""))
+    return (f'<svg class="graf" viewBox="0 0 {W} {H}" role="img" aria-label="{e(titolo)}" '
+            f'preserveAspectRatio="none"><title>{e(titolo)}</title>{"".join(parti)}</svg>')
+
+
+def carta_radar(c, live, rosso):
+    tk = c.get("ticker") or ""
+    sym = simbolo(tk)
+    q = live.get(sym) or {}
+    if not q.get("p") and c.get("prezzo"):
+        q = {"p": c["prezzo"], "pct": c.get("var1g")}
+    pt = c.get("punteggio") or 0
+    kl, lab = STATO_RADAR.get(c.get("stato"), ("", e(c.get("stato"))))
+    tags = (f'<span class="tag {kl}">{pt} · {lab}</span>' if c.get("stato") != "scartato"
+            else f'<span class="tag no">{lab}</span>')
+    if c.get("pronto") == "si":
+        tags += '<span class="tag yes">pronto per domani</span>'
+    elif c.get("pronto") in ("coda", "aspetta"):
+        tags += '<span class="tag may">quasi pronto</span>'
+    tags += '<span class="tag acc">nel piano</span>' if c.get("nelPiano") else ""
+    if c.get("dataMorbida") or not c.get("data"):
+        tags += '<span class="tag">data non ufficiale</span>'
+    et = c.get("etoro") or {}
+    if not et.get("ok", True):
+        tags += '<span class="tag no">non su eToro</span>'
+    elif not et.get("x2", True):
+        tags += '<span class="tag may">eToro solo x1</span>'
+    if c.get("settoreStato") == "freddo":
+        tags += '<span class="tag">settore freddo</span>'
+    col = "var(--yes)" if pt >= 70 else ("var(--may)" if pt >= 50 else "var(--mut)")
+    barra = (f'<div class="bar" aria-label="punteggio {pt} su 100"><span style="width:{max(0, min(pt, 100))}%;'
+             f'background:{col}"></span></div>') if c.get("stato") != "scartato" else ""
+    quando = ""
+    if c.get("data"):
+        quando = f'{giorno(c["data"])} · tra {c.get("giorni")} giorni'
+        en = c.get("entrata") or {}
+        if c.get("dalPiano") and en.get("da"):
+            quando += f' · nel piano compri {giorno(en["da"])}'
+        elif c.get("finestra") == "aperta":
+            quando += f' · <b class="up">finestra aperta fino a {giorno(en["entro"])}</b>'
+        elif c.get("finestra") == "presto" and en.get("da"):
+            quando += f' · compri dal {giorno(en["da"])}'
+        elif c.get("finestra") in ("passata", "tardi"):
+            quando += ' · finestra passata'
+    elif c.get("quando"):
+        quando = e(c["quando"])
+    sal = c.get("salita3m")
+    numeri = []
+    if sal is not None:
+        numeri.append(f'salita 3 mesi <b class="{"down" if sal >= 50 else ""}">{pct(sal, 0)}</b>')
+    if c.get("cassaAnni") is not None:
+        ca = c["cassaAnni"]
+        numeri.append("cassa <b>" + ("genera utili" if ca >= 99 else f"{it(ca, 1)} anni") + "</b>")
+    if c.get("capMld"):
+        cm = c["capMld"]
+        numeri.append("vale <b>" + (f"{it(cm, 1)} mld$" if cm >= 1 else f"{cm * 1000:.0f} M$") + "</b>")
+    if c.get("trimestrale"):
+        numeri.append(f'conti {giorno(c["trimestrale"])[4:]}')
+    altri = c.get("tipo", "fda") not in ("fda", "dati")
+    ctl = "".join(
+        f'<span class="chip {ESITO_ICONA.get(x.get("esito"), ("nd", "–"))[0]}" title="{e(x.get("nota"))}">'
+        f'{ESITO_ICONA.get(x.get("esito"), ("nd", "–"))[1]} '
+        f'{e((NOMI_CTL_ALTRI if altri else NOMI_CTL).get(x.get("k")) or NOMI_CTL.get(x.get("k"), x.get("k")))}</span>'
+        for x in c.get("controlli") or [])
+    allarme = ""
+    giu = q.get("pct") if q.get("pct") is not None else c.get("var1g")
+    if giu is not None and giu <= -15:
+        allarme += (f'<div class="alert no" style="margin:8px 0 0"><b>Crollo del {it(abs(giu), 0)}% oggi.</b> '
+                    'Prima di qualsiasi acquisto va trovata la causa: scrivimi.</div>')
+    if c.get("debole"):
+        allarme += ('<div class="alert no" style="margin:8px 0 0">Segnale di debolezza: scende mentre il suo settore '
+                   'tiene. Se resta così quando si apre la finestra, non si compra.</div>')
+    ordine = ""
+    o = c.get("ordine")
+    if o and c.get("pronto") == "si":
+        ordine = f'<div class="alert yes" style="margin:8px 0 0"><b>Ordine:</b> {e(o["testo"])}</div>'
+        if rosso:
+            ordine += '<div class="sub" style="color:var(--no)">Semaforo rosso adesso: non comprare.</div>'
+    # dettagli
+    note = {x.get("k"): x for x in c.get("controlli") or []}
+    det = ""
+    for v in c.get("voti") or []:
+        k = v.get("k")
+        nome = v.get("nome") or (note.get(k) or {}).get("nome") or NOMI_CTL.get(k, k)
+        nota = v.get("nota") or (note.get(k) or {}).get("nota") or ""
+        det += (f'<div class="row" style="display:block"><span class="k"><b>{e(nome)}</b> · {v.get("punti")}/{v.get("max")}'
+                f'</span><div class="sub" style="margin:2px 0 0">{e(nota)}</div></div>')
+    if c.get("motivi") and c.get("pronto") != "si":
+        det += "<p><b>Perché non è pronto:</b> " + e(" ".join(c["motivi"])) + "</p>"
+    for titolo, k in (("Perché guardarlo", "perche"), ("Cosa può andare storto", "rischi")):
+        if c.get(k):
+            det += f'<p><b>{titolo}:</b> {e(c[k])}</p>'
+    if et.get("nota"):
+        det += f'<p><b>eToro:</b> {e(et["nota"])}</p>'
+    fonti = " · ".join(x for x in (link_https(f.get("u"), f.get("t")) for f in c.get("fonti") or []) if x)
+    if fonti:
+        det += f"<p>{fonti}</p>"
+    det = f'<details class="sk"><summary>Punteggio, motivi e fonti</summary>{det}</details>' if det else ""
+    carta(f'{testa_titolo(tk, c.get("nome", ""), q, sym)}'
+          f'<div class="sub" style="margin-top:6px">{e(c.get("evento"))}{tags}</div>{barra}'
+          f'<div class="sub mono" style="margin-top:4px;font-size:.8rem">{quando}</div>'
+          f'{grafico_radar(c, q.get("p"))}'
+          f'<div class="sub" style="font-size:.8rem">{" · ".join(numeri)}</div>'
+          f'<div class="chips">{ctl}</div>{allarme}{ordine}{det}')
+
+
+def vista_radar(dati, live, oggi, s=None):
+    r = dati.get("radar") or {}
+    meta, lista = r.get("meta") or {}, r.get("lista") or []
+    md('<div class="sub" style="margin:0 2px 10px">Ogni sera il radar rivaluta circa 60 titoli con un evento in arrivo, '
+       'settore per settore. Quando uno è pronto trovi qui l\'ordine per il giorno dopo.</div>')
+    if not lista:
+        carta('<div class="sub">Il radar è in preparazione: arriva qui dopo il primo giro serale.</div>')
+        return
+    # il colore ufficiale è quello delle 18 (semaforo.py); se adesso il mercato è in tempesta vale il rosso
+    colore = meta.get("semaforo") or (s or {}).get("uff")
+    if (s or {}).get("ora") == "rosso" or (s or {}).get("uff") == "rosso":
+        colore = "rosso"
+    rosso = colore == "rosso"
+    aperte = meta.get("aperte") or []
+    massimo = meta.get("massimo") or 3
+    pronti = [c for c in lista if c.get("pronto") == "si"]
+    righe = (riga("Aggiornato", f'{giorno(meta.get("aggiornato", oggi))} alle {(meta.get("aggiornato") or "")[11:16]}')
+             + riga("Titoli guardati", str(len(lista)))
+             + riga("Semaforo", COLORE_TXT.get(colore, e(colore)))
+             + riga("Posti liberi adesso", f'{max(0, massimo - len(aperte))} su {massimo}'
+                    + (f' ({", ".join(aperte)} aperti)' if aperte else ""))
+             + riga("Domani", ("niente acquisti: " + e(meta["pausaDomani"])) if meta.get("pausaDomani")
+                    else "si può comprare, se c'è un titolo pronto"))
+    carta(f'<div class="eyebrow" style="margin:0 0 4px">Radar di stasera</div>{righe}')
+    if rosso:
+        avviso("<b>Semaforo rosso:</b> oggi non si compra niente, nemmeno dal radar.", "no")
+    if pronti:
+        md('<div class="eyebrow">Pronto per domani</div>')
+        for c in pronti:
+            carta_radar(c, live, rosso)
+    else:
+        quasi = [c for c in lista if c.get("pronto") in ("aspetta", "coda")]
+        prossimi = sorted((c for c in lista if c.get("finestra") == "presto" and (c.get("punteggio") or 0) >= 70
+                           and not c.get("nelPiano") and not c.get("dataMorbida") and (c.get("etoro") or {}).get("x2", True)
+                           and (c.get("etoro") or {}).get("ok", True)),
+                          key=lambda c: (c.get("entrata") or {}).get("da", "9"))[:5]
+        testo = "<b>Nessun titolo pronto per domani.</b> "
+        if quasi:
+            testo += ("Quasi pronti, fermi solo per " + e(meta.get("pausaDomani") or "il semaforo") + ": "
+                      + ", ".join(e(c["ticker"]) for c in quasi) + ". ")
+        if prossimi:
+            testo += "Prossime finestre fuori dal piano: " + ", ".join(
+                f'{e(c["ticker"])} dal {giorno(c["entrata"]["da"])}' for c in prossimi) + "."
+        avviso(testo, "acc")
+
+    gruppi = meta.get("gruppi") or []
+    scelte = ["Tutti"] + [g["nome"] for g in gruppi if g.get("n")]
+    scelta = st.selectbox("Settore", scelte, key="radar_settore",
+                          format_func=lambda x: x if x == "Tutti" else
+                          next((f'{g["nome"]} ({g["n"]})' for g in gruppi if g["nome"] == x), x))
+    solo_alti = st.toggle("Solo punteggio 70 o più", key="radar_70")
+    for g in gruppi:
+        if scelta != "Tutti" and g["nome"] != scelta:
+            continue
+        sel = [c for c in lista if c.get("gruppo") == g["k"] and c.get("pronto") != "si"]
+        if solo_alti:
+            sel = [c for c in sel if (c.get("punteggio") or 0) >= 70]
+        if not sel:
+            continue
+        stato = g.get("stato")
+        nota = {"freddo": " · settore freddo (tra i più deboli in 6 mesi)",
+                "caldo": " · settore caldo"}.get(stato, "")
+        md(f'<div class="eyebrow">{e(g["nome"])} · {len(sel)}{nota}</div>')
+        for c in sel:
+            carta_radar(c, live, rosso)
+    spieg = meta.get("spiegazione")
+    if spieg:
+        carta(f'<details class="sk" style="margin:0;border:0;padding:0"><summary>Come funziona il radar</summary>'
+              f'<p>{e(spieg)}</p><p>Nel grafico: la linea blu è il prezzo degli ultimi 6 mesi, fino a oggi; a destra '
+              f'il tempo che manca all\'evento. La banda azzurra è la finestra per comprare (da 30 a 20 sedute prima, '
+              f'o il giorno del piano), la linea tratteggiata il giorno di vendita, la linea nera il giorno '
+              f'dell\'evento.</p></details>')
+
+
 # ---------------------------------------------------------------- pagina
 if not accesso():
     st.stop()
@@ -1322,7 +1598,7 @@ if not file_dati():
     st.error("Mancano i dati del piano (dati.json, o dati.enc con la chiave in Secrets): chiedi a Claude.")
     st.stop()
 
-VISTE = ["Oggi", "Risultati", "Calendario", "Decisioni", "Consigliati", "Posizioni", "Ribasso", "News"]
+VISTE = ["Oggi", "Radar", "Risultati", "Calendario", "Decisioni", "Consigliati", "Posizioni", "Ribasso", "News"]
 if st.session_state.get("vista") not in VISTE:
     st.session_state["vista"] = "Oggi"
 st.segmented_control("Sezione", VISTE, key="vista", label_visibility="collapsed")
@@ -1342,7 +1618,9 @@ def pagina():
     tickers |= {c.get("ticker") for c in lista_consigliati(dati)}
     tickers |= {c.get("ticker") for c in ordini_aperti(dati, oggi) + decisioni(dati, oggi)}
     tickers |= {o.get("titolo") for o in dati.get("operazioni", []) if not o.get("dataUscita")}
-    simboli = tuple(sorted({simbolo(t) for t in tickers if t} | {"XBI", "^VIX"}))
+    if (st.session_state.get("vista") or "Oggi") == "Radar":
+        tickers |= {c.get("ticker") for c in (dati.get("radar") or {}).get("lista") or []}
+    simboli = tuple(sorted({simbolo(t) for t in tickers if t} | {"XBI", "^VIX", "^GSPC"}))
 
     errore = None
     try:
@@ -1380,6 +1658,8 @@ def pagina():
         vista_news(dati)
     elif vista == "Consigliati":
         vista_consigliati(dati, live, oggi, xbi_a, s, cap)
+    elif vista == "Radar":
+        vista_radar(dati, live, oggi, s)
     else:
         vista_ribasso(dati, live, xbi_a)
 
